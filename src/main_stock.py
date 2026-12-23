@@ -51,10 +51,24 @@ def run_stock_etl():
         curr_task = "transform_daily_stock_price"
         price_df = transform_daily_stock_price(stock_df)
 
+        # 변환 과정에서 모든 행이 제거된 종목 확인
+        extracted_tickers = set(stock_df["ticker"])
+        valid_tickers = set(price_df["ticker"])
+        dropped_tickers = extracted_tickers - valid_tickers
+
+        for ticker in dropped_tickers:
+            errors.append({
+                "ticker": ticker,
+                "pipeline_step": curr_step,
+                "task_name": curr_task,
+                "error_type": "NoValidPriceRows",
+                "error_msg": "All rows were removed due to missing values"
+            })
+
         curr_task = "transform_daily_stock_indicator"
         indicator_df = transform_daily_stock_indicator(price_df, refresh_start_dates)
         logger.info("Transform completed: %d price rows, %d indicator rows", len(price_df), len(indicator_df))
-
+        
         # Load
         curr_step = "load"
         curr_task = "load_stock_info"
@@ -74,7 +88,7 @@ def run_stock_etl():
             job_id,
             status,
             total_tickers=len(tickers),
-            success_tickers=price_df["ticker"].nunique(),
+            success_tickers=len(valid_tickers),
             failed_tickers=len(errors)
         )
         logger.info("Stock ETL finished")
