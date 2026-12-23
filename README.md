@@ -19,40 +19,67 @@ S&P 500 구성 종목의 일별 주가 데이터를 자동 수집하여 PostgreS
 - **psycopg2**
 
 ### Testing & Operations
-- **Git / Github**
+- **Git / GitHub**
 - **pytest**
 - **dotenv**
-- **Window Task Scheduler**
+- **Windows Task Scheduler**
 
 ## Architecture
 ```mermaid
 flowchart TD
-    W[Windows Task Scheduler] --> |Weekly / Monthly| E1[Extract]
-    W --> |After Market Close| E2[Load Active Symbols]
-    subgraph CompanyETL["Company ETL"]
-        Wiki[Wikipedia / S&P 500 List] --> |Ticker 수집| E1
-        E1 --> L1[Load]
-        L1 --> |Upsert| DB1[(Company Table)]
-    end
-    subgraph StockETL["Stock ETL"]
-        DB1 --> |S&P 500 active symbols| E2
-        E2 --> C{최근 적재일 <br/> 존재?}
-        C --> |No| B[Backfill]
-        C --> |Yes| I[Incremental]
-        B --> Y[yfinance]
-        I --> Y
-        Y --> T[Transform]
-        T --> L2[Load] 
-        L2 --> |Upsert| DB2[(Stock Table)]
-    end
-    CompanyETL -.오류시.-> E[(etl_error_log)]
-    StockETL -.오류시.-> E
-    CompanyETL -.실행기록.-> J[(etl_job_history)]
-    StockETL -.실행기록.-> J
-    J ~~~ E
+    W[Windows Task Scheduler]
 
-    style CompanyETL fill:#fff7e6
-    style StockETL fill:#e6f0ff
+    W --> |Weekly| E1
+    W --> |After Market Close| E2
+
+    subgraph CompanyETL["Company ETL"]
+        E1[Extract Tickers]
+        Wiki[Wikipedia S&P 500] --> E1
+        E1 --> C1[Extract Company Info]
+        Y1[yfinance] --> C1
+        C1 --> L1[Load Company Info]
+    end
+
+    subgraph StockETL["Stock ETL"]
+        E2[Load Active Tickers]
+        E2 --> R[조회 시작일 결정]
+        R --> C{저장된 거래일이<br/>2개 이상인가?}
+
+        C --> |No| B[Backfill<br/>2015-01-01부터]
+        C --> |Yes| I[Incremental<br/>최근 2개 거래일 포함]
+
+        B --> Y2[yfinance]
+        I --> Y2
+
+        Y2 --> T1[데이터 정제 및 OHLC 검증]
+        T1 --> T2[파생 지표 계산]
+        T2 --> L2[Load Stock Data<br/>Single Transaction]
+    end
+
+    subgraph DB["PostgreSQL"]
+        D1[(company)]
+        D2[(daily_stock_price)]
+        D3[(daily_stock_indicator)]
+        J[(etl_job_history)]
+        E[(etl_error_log)]
+    end
+
+    L1 --> |Upsert / Deactivate| D1
+    D1 --> |Active Tickers| E2
+    D2 --> |거래일 이력| R
+    D2 --> |증분 계산용 과거 데이터| T2
+
+    L2 --> |Upsert| D2
+    L2 --> |Upsert| D3
+
+    CompanyETL -. 실행 이력 .-> J
+    StockETL -. 실행 이력 .-> J
+    CompanyETL -. 오류 기록 .-> E
+    StockETL -. 오류 기록 .-> E
+
+    style CompanyETL fill:#fff7e6,stroke:#d4a373,color:#333
+    style StockETL fill:#e6f0ff,stroke:#6495ed,color:#333
+    style DB fill:#e8f5e9,stroke:#66bb6a,color:#333
 ```
 
 ## Data Flow
@@ -135,6 +162,14 @@ erDiagram
 `company` 테이블에서 `is_active = TRUE`인 종목을 대상으로,
 `daily_stock_price`에 저장된 거래일을 조회하여 수집 시작일을 결정한다.
 
+| 구분 | 적용 조건 | 수집 시작일 |
+|---|---|---|
+| Backfill | 기존 적재 데이터가 2개 거래일 미만 | 2015-01-01 |
+| Incremental | 기존 적재 데이터가 2개 거래일 이상 | DB에 저장된 두 번째로 최신인 거래일 |
+
+백필 시작일은 `BACKFILL_START_DATE`, 재조회 거래일 수는
+`REFRESH_LOOKBACK_DAYS`를 통해 설정할 수 있다.
+
 수집 시작일은 종목별로 계산하므로, 신규 편입 종목의 백필과
 기존 종목의 증분 수집을 동일한 실행에서 처리할 수 있다.
 
@@ -174,14 +209,28 @@ yfinance의 과거 데이터가 이후 정정되는 사례를 확인하여,
 ## Data Quality
 
 ### 검증 항목
-- **OHLC 관계 검증**: `high >= low`, `high >= open/close`, `low <= open/close` 조건을 검증한다. 조건을 만족하지 않는 데이터는 삭제하지 않고 `ohlc_valid = False`로 표시하여 원천 데이터의 이상 여부를 추적할 수 있도록 한다.
-- **값의 범위 검증**: 가격과 거래량이 음수가 되지 않도록 DB CHECK 제약조건을 적용하여 비정상적인 값의 적재를 방지한다.
-- **중복 데이터 방지**: `(ticker, trade_date)`를 복합 PK로 설정하여 동일 종목의 동일 거래일 데이터가 중복 저장되지 않도록 한다.
+
+| 검증 항목 | 검증 조건 | 처리 방식 |
+|---|---|---|
+| 결측치 검증 | 필수 컬럼에 결측치 존재 | 해당 행 제외 및 경고 로그 기록 |
+| OHLC 정합성 검증 | 시가 또는 종가가 저가~고가 범위를 벗어남 | 다른 DB 제약조건을 만족하면 `ohlc_valid = False`로 적재 |
+| 가격 및 거래량 검증 | 가격 또는 거래량이 음수 | DB CHECK 제약조건으로 적재 거부 |
+| 고가·저가 관계 검증 | `high_price < low_price` | DB CHECK 제약조건으로 적재 거부 |
+| 중복 데이터 방지 | 동일한 `(ticker, trade_date)` 존재 | 복합 PK와 Upsert를 통해 기존 데이터 갱신 |
 
 ### 설계 원칙
-- **원천 데이터 보존**: yfinance가 반환하는 값 자체가 잘못되는 경우가 있어 이상 데이터를 임의로 삭제하지 않고 검증 결과를 별도의 컬럼으로 기록한다.
-- **Python + DB 이중 검증**: Python 변환 과정에서 데이터 유효성을 확인하고, DB 제약조건을 통해 최종 적재 단계에서도 데이터 무결성을 보장한다.
-- **추적 가능성**: 데이터의 이상 여부를 별도로 기록하여 이후 원천 데이터 문제와 변환 로직 문제를 구분할 수 있도록 한다.
+
+- **이상 데이터의 조건부 보존**  
+  원천 데이터의 소급 정정 가능성을 고려하여 시가·종가의 범위 위반은
+  임의로 삭제하지 않고 `ohlc_valid` 컬럼에 검증 결과를 기록한다.
+
+- **Python + DB 이중 검증**  
+  Python 변환 단계에서 결측치와 OHLC 정합성을 검증하고,
+  DB 제약조건을 통해 가격·거래량의 범위와 데이터 무결성을 검증한다.
+
+- **추적 가능성**  
+  검증 결과와 경고 로그를 활용하여 이상 데이터를 식별하고
+  이후 원천 데이터의 정정 여부를 확인할 수 있도록 한다.
 
 ## Error Handling
 
@@ -191,9 +240,34 @@ yfinance의 과거 데이터가 이후 정정되는 사례를 확인하여,
 - **error_type, error_msg**: 오류 유형과 상세 메세지를 남겨 재현 및 원인 분석에 활용한다.
 
 ### 설계 의도
-`etl_job_history`는 ETL 실행 단위의 처리 결과를 요약하고, `etl_error_log`는 해당 실행 중 발생한 개별 오류의 상세 정보를 기록하도록 한다.
-개별 종목의 실패가 전체 ETL 실행 실패로 이어지지 않도록 오류를 수집하고 다른 종목의 처리를 계속한다. 전체 작업은 성공한 종목과 실패한 종목의 결과에 따라 `success`, `partial_success`, `failed` 상태로 종료할 수 있도록 한다.
-ETL 실행 중 발생한 오류는 `errors`에 수집한 후, 전체 ETL 실행이 완료되면 `etl_error_log`에 일괄 적재한다.
+`etl_job_history`는 ETL 실행 단위의 처리 결과를 요약하고,
+`etl_error_log`는 해당 실행 중 발생한 개별 오류의 상세 정보를 기록한다.
+수집 단계에서 특정 종목의 조회가 최종 실패하면 오류를 `errors`에 수집하고
+다음 종목을 처리한다. 수집된 오류는 데이터 적재 이후 `etl_error_log`에
+일괄 적재한다.
+변환·적재 단계에서 처리되지 않은 예외가 발생하면 전체 실행을 실패 상태로 종료한다.
+
+ETL 실행 결과는 다음과 같이 구분한다.
+
+- `success` : 종목별 수집 오류 없이 정상 종료
+- `partial_success` : 종목별 수집 오류가 발생했으나 파이프라인은 정상 종료
+- `failed` : 파이프라인 실행 중 예외가 발생하여 작업 중단
+
+### 트랜잭션 및 롤백
+
+주가 데이터와 파생 지표 간의 정합성을 유지하기 위해
+`daily_stock_price`와 `daily_stock_indicator`의 적재 작업을
+하나의 트랜잭션으로 처리한다.
+
+- 두 테이블의 적재가 모두 성공하면 Commit한다.
+- 적재 도중 DB 제약조건 위반 등의 예외가 발생하면 해당 트랜잭션
+  전체를 Rollback한다.
+
+이를 통해 주가 데이터만 갱신되고 파생 지표는 갱신되지 않는
+부분 적재 문제를 방지한다.
+
+다만 하나의 종목에서 발생한 제약조건 위반으로도 해당 실행의
+전체 주가 및 파생 지표 적재가 롤백될 수 있다는 한계가 있다.
 
 ## Retry
 
@@ -207,45 +281,93 @@ ETL 실행 중 발생한 오류는 `errors`에 수집한 후, 전체 ETL 실행�
 
 ## 실행 방법
 
-### Installation
-```bash
-git clone https://github.com/wnjseo/stock-data-pipeline
-cd stock-data-pipeline
+Windows PowerShell 환경을 기준으로 작성하였다.
+
+### 1. 사전 준비
+
+- Python
+- PostgreSQL
+- Git
+
+PostgreSQL 서버가 실행 중이어야 하며, `psql` 명령어를
+사용할 수 있어야 한다.
+
+### 2. 프로젝트 설치
+
+```powershell
+git clone https://github.com/wnjseo/stock-data-pipeline.git
+Set-Location stock-data-pipeline
+
 python -m venv venv
-venv\Scripts\activate
-pip install -r requirements.txt
+.\venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
 ```
 
-### Configuration
-1. `.env.example`을 복사하여 `.env` 파일을 생성한다.
-```bash
-copy .env.example .env
-```
-2. `.env` 파일에 PostgreSQL 접속 정보를 입력한다.
+### 3. 환경변수 설정
+
+프로젝트 루트 디렉터리에 `.env` 파일을 생성하고
+PostgreSQL 접속 정보를 입력한다.
+
 ```env
 DB_HOST=localhost
 DB_PORT=5432
 DB_NAME=stock_etl
 DB_USER=your_user
-DB_PW=your_pw
-```
-3. 데이터베이스 스키마를 생성한다.
-```bash
-psql -U your_user -d stock_etl -f 01_create_tables.sql
+DB_PW=your_password
 ```
 
-### Run
-> 최초 실행 시 `main_company.py`를 먼저 실행하여 회사 정보를 적재해야
-> `main_stock.py`가 참조할 active 종목 목록이 생성된다.
+### 4. 데이터베이스 초기화
 
-Windows Task Scheduler에 main_company.py와 main_stock.py를 등록하여 주기적으로 실행할 수 있다.
+데이터베이스 생성 권한이 있는 계정으로 `stock_etl`을 생성한다.
+이미 존재하는 경우 생성 과정을 생략한다.
 
-```bash
-# 회사 정보 ETL (주 1회 실행 권장)
-python main_company.py
+```powershell
+psql -U your_user -d postgres -c "CREATE DATABASE stock_etl"
+```
 
-# 주가 ETL (장 마감 후 실행 권장)
-python main_stock.py
+최초 실행 전에 테이블을 생성한다.
+
+```powershell
+psql -U your_user -d stock_etl -f sql/01_create_tables.sql
+```
+
+### 5. ETL 실행
+
+최초 실행 시 회사 정보 ETL을 먼저 실행하여
+주가 수집 대상이 되는 활성 종목 목록을 생성한다.
+
+```powershell
+# 회사 정보 ETL
+python src/main_company.py
+
+# 주가 정보 ETL
+python src/main_stock.py
+```
+
+주가 정보 ETL은 종목별 기존 적재 이력에 따라
+Backfill 또는 Incremental Load를 자동으로 수행한다.
+
+### 6. 스케줄링
+
+Windows 작업 스케줄러를 활용하여 ETL을 주기적으로 실행할 수 있다.
+
+| 실행 파일 | 권장 실행 주기 |
+|---|---|
+| `src/main_company.py` | 주 1회 |
+| `src/main_stock.py` | 미국 증시 거래일 장 마감 후 |
+
+## 테스트
+
+pytest를 활용하여 주가 데이터 변환 로직을 검증한다.
+
+- 정상 OHLCV 데이터 처리
+- 빈 데이터 처리
+- 필수 컬럼 결측치 제거
+- 시가·종가 범위 위반 감지 및 원본 값 보존
+- 데이터 타입 변환
+
+```powershell
+python -m pytest -o pythonpath=src -v
 ```
 
 ## 발견한 실제 문제와 해결 방법

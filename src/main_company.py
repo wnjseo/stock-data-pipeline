@@ -49,7 +49,12 @@ def run_company_etl():
         load_error_log(job_id, errors)
         logger.info("Load completed")
 
-        status = "partial_success" if errors else "success"
+        if not tickers or company_df.empty:
+            status = "failed"
+        elif errors:
+            status = "partial_success"
+        else:
+            status = "success"
 
         finish_etl_job(
             job_id,
