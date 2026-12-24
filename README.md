@@ -1,6 +1,6 @@
 # 📈 Stock-Data-Pipeline
 
-S&P 500 구성 종목의 일별 주가 데이터를 자동 수집하여 PostgreSQL에 적재하는 ETL 파이프라인입니다.
+S&P 500 구성 종목의 일별 주가 데이터를 자동 수집하여 PostgreSQL에 적재하는 ETL 파이프라인이다.
 
 ## 프로젝트 목적
 
